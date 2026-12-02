@@ -1209,7 +1209,7 @@ class _EmptyCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            'No courses are mapped to $profName yet.\nAsk the moderator to assign courses.',
+            'No courses are mapped to $profName yet.\nAsk the admin to assign courses.',
             textAlign: TextAlign.center,
             style: const TextStyle(fontSize: 12, color: Color(0xFF64748B), height: 1.4),
           ),

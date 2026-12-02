@@ -16,7 +16,7 @@ class _LoginScreenState extends State<LoginScreen> {
     final auth = context.read<AuthProvider>();
     final localData = context.read<ModeratorDataProvider>();
     final success = await auth.signInWithGoogle();
-    if (success) {
+    if (success && !localData.cloud) {
       await localData.loadFromStorage();
       localData.registerLocalStudent(auth.userEmail, auth.userName);
     }

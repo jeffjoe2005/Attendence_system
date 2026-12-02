@@ -7,7 +7,7 @@ import 'package:attendance_system/providers/portal_provider.dart';
 import 'package:attendance_system/screens/portal_home.dart';
 
 void main() {
-  for (final role in ['student', 'cr', 'professor', 'moderator']) {
+  for (final role in ['student', 'cr', 'professor', 'admin']) {
     testWidgets('$role portal uses authoritative data at phone width',
         (tester) async {
       tester.view.physicalSize = const Size(390, 844);
@@ -39,7 +39,7 @@ void main() {
             'student_count': 1
           }
         ],
-        'managed_ids': role == 'professor' || role == 'moderator' ? ['c'] : [],
+        'managed_ids': role == 'professor' || role == 'admin' ? ['c'] : [],
         'enrolled_ids': ['c'],
         'permissions': [],
         'sessions': [],
@@ -73,7 +73,7 @@ void main() {
         expect(find.text('Roster & attendance'), findsOneWidget);
         expect(find.text('Add person'), findsNothing);
       }
-      if (role == 'moderator') {
+      if (role == 'admin') {
         await tester.tap(find.text('Add person'));
         await tester.pumpAndSettle();
         expect(find.text('Assigned role'), findsOneWidget);

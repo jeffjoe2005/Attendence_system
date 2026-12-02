@@ -10,6 +10,7 @@ import 'package:attendance_system/providers/moderator_data_provider.dart';
 import 'package:attendance_system/screens/auth/login_screen.dart';
 import 'package:attendance_system/screens/student/student_dashboard.dart';
 import 'package:attendance_system/services/api_service.dart';
+import 'package:attendance_system/config/data_mode.dart';
 
 void main() {
   testWidgets(
@@ -233,6 +234,9 @@ void main() {
 
   testWidgets('AppRouter opens server-backed student view after authentication',
       (tester) async {
+    // This fixture exercises the explicit legacy server mode and its dev login.
+    DataMode.cloudOverride = false;
+    addTearDown(() => DataMode.cloudOverride = null);
     ApiService.testMode = true;
     final oldClient = ApiService.client;
     ApiService.client = MockClient((request) async => http.Response(

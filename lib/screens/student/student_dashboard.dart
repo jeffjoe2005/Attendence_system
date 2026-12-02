@@ -6,30 +6,30 @@ import '../../providers/moderator_data_provider.dart';
 // ─────────────────────────────────────────────────────────────
 //  Theme & Attendance Threshold Palette
 // ─────────────────────────────────────────────────────────────
-const _kInk    = Color(0xFF0F172A);
-const _kMuted  = Color(0xFF64748B);
-const _kLine   = Color(0xFFE2E8F0);
+const _kInk = Color(0xFF0F172A);
+const _kMuted = Color(0xFF64748B);
+const _kLine = Color(0xFFE2E8F0);
 const _kPageBg = Color(0xFFF1F5F9);
 const _kSoftBg = Color(0xFFF8FAFC);
 
-const _kRed       = Color(0xFFEF4444); // < 75 %
-const _kRedText   = Color(0xFFB91C1C);
-const _kRedBg     = Color(0xFFFEE2E2);
+const _kRed = Color(0xFFEF4444); // < 75 %
+const _kRedText = Color(0xFFB91C1C);
+const _kRedBg = Color(0xFFFEE2E2);
 const _kRedBorder = Color(0xFFFCA5A5);
 
-const _kYellow       = Color(0xFFEAB308); // 75 – 80 %
-const _kYellowText   = Color(0xFFA16207);
-const _kYellowBg     = Color(0xFFFEF9C3);
+const _kYellow = Color(0xFFEAB308); // 75 – 80 %
+const _kYellowText = Color(0xFFA16207);
+const _kYellowBg = Color(0xFFFEF9C3);
 const _kYellowBorder = Color(0xFFFDE047);
 
-const _kGreen       = Color(0xFF22C55E); // > 80 %
-const _kGreenText   = Color(0xFF15803D);
-const _kGreenBg     = Color(0xFFDCFCE7);
+const _kGreen = Color(0xFF22C55E); // > 80 %
+const _kGreenText = Color(0xFF15803D);
+const _kGreenBg = Color(0xFFDCFCE7);
 const _kGreenBorder = Color(0xFF86EFAC);
 
-const _kNeutral       = Color(0xFF94A3B8); // 0 classes taken
-const _kNeutralText   = Color(0xFF475569);
-const _kNeutralBg     = Color(0xFFF8FAFC);
+const _kNeutral = Color(0xFF94A3B8); // 0 classes taken
+const _kNeutralText = Color(0xFF475569);
+const _kNeutralBg = Color(0xFFF8FAFC);
 const _kNeutralBorder = Color(0xFFE2E8F0);
 
 enum _AttendanceBand { all, short, borderline, good }
@@ -107,6 +107,7 @@ class _CourseAttendanceItem {
     required this.prof,
     required this.attended,
     required this.total,
+    required this.recordedClasses,
     required this.pct,
     required this.style,
   });
@@ -117,6 +118,7 @@ class _CourseAttendanceItem {
   final String prof;
   final int attended;
   final int total;
+  final int recordedClasses;
   final double? pct;
   final _AttendanceStyle style;
 }
@@ -125,10 +127,20 @@ class _CourseAttendanceItem {
 //  Student Portal
 // ─────────────────────────────────────────────────────────────
 class StudentDashboard extends StatefulWidget {
-  const StudentDashboard({super.key, this.studentRoll});
+  const StudentDashboard(
+      {super.key,
+      this.studentRoll,
+      this.studentProfile,
+      this.allocatedCourses,
+      this.attendanceSessions,
+      this.embedded = false});
 
   /// Optional explicit student roll override (useful for preview/testing).
   final String? studentRoll;
+  final Map<String, String>? studentProfile;
+  final List<Map<String, String>>? allocatedCourses;
+  final List<Map<String, dynamic>>? attendanceSessions;
+  final bool embedded;
 
   @override
   State<StudentDashboard> createState() => _StudentDashboardState();
@@ -139,6 +151,7 @@ class _StudentDashboardState extends State<StudentDashboard>
   final TextEditingController _searchCtrl = TextEditingController();
   late final AnimationController _animCtrl;
   String _searchQuery = '';
+  String? _previewRoll;
   _AttendanceBand _selectedBand = _AttendanceBand.all;
 
   @override
@@ -186,6 +199,7 @@ class _StudentDashboardState extends State<StudentDashboard>
     AuthProvider auth,
     ModeratorDataProvider modData,
   ) {
+    if (widget.studentProfile != null) return widget.studentProfile!;
     final overrideRoll = widget.studentRoll?.trim() ?? '';
     if (overrideRoll.isNotEmpty) {
       final matched = modData.students.where((s) => s['roll'] == overrideRoll);
@@ -194,21 +208,48 @@ class _StudentDashboardState extends State<StudentDashboard>
       }
     }
 
+    if (auth.userRole == 'developer' && modData.students.isNotEmpty) {
+      final selected =
+          modData.students.where((s) => s['roll'] == _previewRoll).firstOrNull;
+      if (selected != null) return selected;
+      final recent = modData.attendanceSessions.toList()
+        ..sort((a, b) => '${b['date']}'.compareTo('${a['date']}'));
+      Map<String, String>? candidate;
+      for (final session in recent) {
+        final rolls = [
+          ...session['presentRolls'] as Iterable,
+          ...session['absentRolls'] as Iterable
+        ];
+        candidate = modData.students
+            .where((s) => rolls.contains(s['roll']))
+            .firstOrNull;
+        if (candidate != null) break;
+      }
+      candidate ??= modData.students.first;
+      _previewRoll = candidate['roll'];
+      return candidate;
+    }
+
     final user = auth.userModel;
     if (user != null) {
-      final userRoll = user.rollNumber.trim();
+      final userRoll = user.rollNumber.trim().toUpperCase();
       final userEmail = user.email.trim().toLowerCase();
+      final emailRoll = userEmail.split('@').first.toUpperCase();
       final matched = modData.students.where((s) =>
-          (userRoll.isNotEmpty && s['roll'] == userRoll) ||
-          (userEmail.isNotEmpty && (s['email'] ?? '').toLowerCase() == userEmail));
+          (userRoll.isNotEmpty && s['roll']?.toUpperCase() == userRoll) ||
+          (RegExp(r'^\d{2}[A-Z]{2,3}\d+$').hasMatch(emailRoll) &&
+              s['roll']?.toUpperCase() == emailRoll) ||
+          (userEmail.isNotEmpty &&
+              (s['email'] ?? '').toLowerCase() == userEmail));
       if (matched.isNotEmpty) {
         return matched.first;
       }
       return {
-        'roll': userRoll.isNotEmpty ? userRoll : 'NITG-STD',
+        'roll': userRoll,
         'name': user.name.isNotEmpty ? user.name : 'Student',
         'branch': user.branch.isNotEmpty ? user.branch : 'ECE',
-        'semester': user.semester > 0 ? _semesterLabelFromInt(user.semester) : 'VI Sem',
+        'semester':
+            user.semester > 0 ? _semesterLabelFromInt(user.semester) : 'VI Sem',
         'email': user.email,
       };
     }
@@ -235,20 +276,27 @@ class _StudentDashboardState extends State<StudentDashboard>
       final code = c['code'] ?? '';
       final name = c['name'] ?? '';
       final type = c['type'] ?? 'Theory';
-      final prof = modData.getProfessorForCourse(code) ?? 'Unassigned';
+      final prof =
+          c['professor'] ?? modData.getProfessorForCourse(code) ?? 'Unassigned';
 
-      final sessions = modData.getSessionsForCourse(code);
+      final sessions = widget.attendanceSessions
+              ?.where((s) => c['id'] != null ? s['courseId'] == c['id'] : s['courseCode'] == code)
+              .toList() ??
+          modData.getSessionsForCourse(code, courseId: c['id']);
       int attended = 0;
       for (final s in sessions) {
-        final presents = List<String>.from(s['presentRolls'] as Iterable? ?? []);
+        final presents =
+            List<String>.from(s['presentRolls'] as Iterable? ?? []);
         if (presents.contains(activeRoll)) {
           attended++;
         }
       }
 
-      final total = sessions.where((s) =>
-          (s['presentRolls'] as Iterable? ?? []).contains(activeRoll) ||
-          (s['absentRolls'] as Iterable? ?? []).contains(activeRoll)).length;
+      final total = sessions
+          .where((s) =>
+              (s['presentRolls'] as Iterable? ?? []).contains(activeRoll) ||
+              (s['absentRolls'] as Iterable? ?? []).contains(activeRoll))
+          .length;
       final double? pct = total > 0 ? (attended / total) * 100 : null;
       return _CourseAttendanceItem(
         code: code,
@@ -257,6 +305,7 @@ class _StudentDashboardState extends State<StudentDashboard>
         prof: prof,
         attended: attended,
         total: total,
+        recordedClasses: sessions.length,
         pct: pct,
         style: _AttendanceStyle.fromPercentage(pct),
       );
@@ -275,16 +324,20 @@ class _StudentDashboardState extends State<StudentDashboard>
     final semester = studentData['semester'] ?? 'VI Sem';
     final normBranch = ModeratorDataProvider.normalizeBranch(branch);
 
-    final enrolledCourses = modData.courses.where((c) {
-      final rawB = c['branch'] ?? '';
-      final normB = ModeratorDataProvider.normalizeBranch(rawB);
-      final s = c['semester'] ?? '';
-      return (normB == normBranch || rawB == 'General') && s == semester;
-    }).toList();
+    final enrolledCourses = widget.allocatedCourses ??
+        (modData.cloud ? modData.coursesForStudent(studentData) : modData.courses.where((c) {
+          final rawB = c['branch'] ?? '';
+          final normB = ModeratorDataProvider.normalizeBranch(rawB);
+          final s = c['semester'] ?? '';
+          return (normB == normBranch || rawB == 'General') &&
+              ModeratorDataProvider.normalizeSemester(s) ==
+                  ModeratorDataProvider.normalizeSemester(semester);
+        }).toList());
 
     final allItems = _buildCourseItems(enrolledCourses, activeRoll, modData);
     final filteredItems = allItems.where((item) {
-      if (_selectedBand != _AttendanceBand.all && item.style.band != _selectedBand) {
+      if (_selectedBand != _AttendanceBand.all &&
+          item.style.band != _selectedBand) {
         return false;
       }
       if (_searchQuery.isNotEmpty) {
@@ -301,18 +354,21 @@ class _StudentDashboardState extends State<StudentDashboard>
       body: SafeArea(
         child: Column(
           children: [
-            _StudentHeader(
-              studentName: studentName,
-              activeRoll: activeRoll,
-              branch: branch,
-              semester: semester,
-              onSignOut: () => context.read<AuthProvider>().signOut(),
-            ),
+            if (!widget.embedded)
+              _StudentHeader(
+                studentName: studentName,
+                activeRoll: activeRoll,
+                branch: branch,
+                semester: semester,
+                onSignOut: () => context.read<AuthProvider>().signOut(),
+              ),
             Expanded(
               child: FadeTransition(
-                opacity: CurvedAnimation(parent: _animCtrl, curve: Curves.easeOut),
+                opacity:
+                    CurvedAnimation(parent: _animCtrl, curve: Curves.easeOut),
                 child: ListView(
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
                   children: [
                     Center(
                       child: ConstrainedBox(
@@ -320,6 +376,34 @@ class _StudentDashboardState extends State<StudentDashboard>
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            if (auth.userRole == 'developer' &&
+                                !widget.embedded &&
+                                widget.studentRoll == null &&
+                                modData.students.isNotEmpty)
+                              Padding(
+                                  padding: const EdgeInsets.only(bottom: 16),
+                                  child: DropdownButtonFormField<String>(
+                                    key:
+                                        ValueKey('student-preview-$activeRoll'),
+                                    initialValue: activeRoll,
+                                    isExpanded: true,
+                                    decoration: const InputDecoration(
+                                        labelText:
+                                            'Student preview · registered student'),
+                                    items: modData.students
+                                        .map((s) => DropdownMenuItem(
+                                            value: s['roll'],
+                                            child: Text(
+                                                '${s['roll']} · ${s['name']}',
+                                                overflow:
+                                                    TextOverflow.ellipsis)))
+                                        .toList(),
+                                    onChanged: (roll) => setState(() {
+                                      _previewRoll = roll;
+                                      _selectedBand = _AttendanceBand.all;
+                                      _searchCtrl.clear();
+                                    }),
+                                  )),
                             _ToolbarSection(
                               totalCount: allItems.length,
                               visibleCount: filteredItems.length,
@@ -328,20 +412,23 @@ class _StudentDashboardState extends State<StudentDashboard>
                               hasQuery: _searchQuery.isNotEmpty,
                               onSelectBand: (band) {
                                 setState(() {
-                                  _selectedBand = _selectedBand == band ? _AttendanceBand.all : band;
+                                  _selectedBand = _selectedBand == band
+                                      ? _AttendanceBand.all
+                                      : band;
                                 });
                               },
                               onClearSearch: () => _searchCtrl.clear(),
                             ),
                             const SizedBox(height: 16),
-
                             if (allItems.isEmpty)
-                              _EmptyCoursesCard(branch: branch, semester: semester)
+                              _EmptyCoursesCard(
+                                  branch: branch, semester: semester)
                             else if (filteredItems.isEmpty)
                               _NoMatchingCoursesCard(
                                 onResetFilters: () {
                                   _searchCtrl.clear();
-                                  setState(() => _selectedBand = _AttendanceBand.all);
+                                  setState(() =>
+                                      _selectedBand = _AttendanceBand.all);
                                 },
                               )
                             else
@@ -380,7 +467,8 @@ class _StudentHeader extends StatelessWidget {
   final VoidCallback onSignOut;
 
   static String _initials(String name) {
-    final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    final parts =
+        name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
     if (parts.isEmpty) return 'S';
     if (parts.length == 1) return parts.first[0].toUpperCase();
     return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
@@ -426,23 +514,24 @@ class _StudentHeader extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Flexible(
-                          child: Text(
-                            studentName,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w800,
-                              color: _kInk,
-                              letterSpacing: -0.3,
-                            ),
+                        Text(
+                          studentName,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                            color: _kInk,
+                            letterSpacing: -0.3,
                           ),
                         ),
-                        const SizedBox(width: 8),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 2),
                           decoration: BoxDecoration(
                             color: const Color(0xFFEFF6FF),
                             borderRadius: BorderRadius.circular(5),
@@ -464,7 +553,8 @@ class _StudentHeader extends StatelessWidget {
                       spacing: 6,
                       runSpacing: 4,
                       children: [
-                        if (activeRoll.isNotEmpty) _MetaChip(label: activeRoll, bold: true),
+                        if (activeRoll.isNotEmpty)
+                          _MetaChip(label: activeRoll, bold: true),
                         _MetaChip(label: branch),
                         _MetaChip(label: semester),
                       ],
@@ -479,14 +569,18 @@ class _StudentHeader extends StatelessWidget {
               OutlinedButton.icon(
                 onPressed: onSignOut,
                 icon: const Icon(Icons.logout_rounded, size: 15),
-                label: const Text('Logout', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                label: const Text('Logout',
+                    style:
+                        TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: _kInk,
                   backgroundColor: _kSoftBg,
                   side: const BorderSide(color: _kLine),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                   minimumSize: const Size(0, 36),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(9)),
                 ),
               ),
             ],
@@ -578,7 +672,8 @@ class _ToolbarSection extends StatelessWidget {
                     ),
                   ),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                     decoration: BoxDecoration(
                       color: _kInk,
                       borderRadius: BorderRadius.circular(20),
@@ -603,12 +698,15 @@ class _ToolbarSection extends StatelessWidget {
                   style: const TextStyle(fontSize: 12.5, color: _kInk),
                   decoration: InputDecoration(
                     hintText: 'Search code, course, or faculty...',
-                    hintStyle: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-                    prefixIcon: const Icon(Icons.search_rounded, size: 17, color: _kMuted),
+                    hintStyle:
+                        const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                    prefixIcon: const Icon(Icons.search_rounded,
+                        size: 17, color: _kMuted),
                     suffixIcon: hasQuery
                         ? IconButton(
                             onPressed: onClearSearch,
-                            icon: const Icon(Icons.close_rounded, size: 16, color: _kMuted),
+                            icon: const Icon(Icons.close_rounded,
+                                size: 16, color: _kMuted),
                             padding: EdgeInsets.zero,
                           )
                         : null,
@@ -783,7 +881,8 @@ class _ResponsiveCourseGrid extends StatelessWidget {
             children: items
                 .map((item) => Padding(
                       padding: const EdgeInsets.only(bottom: 12),
-                      child: _CourseAttendanceCard(item: item, fillHeight: false),
+                      child:
+                          _CourseAttendanceCard(item: item, fillHeight: false),
                     ))
                 .toList(),
           );
@@ -795,7 +894,9 @@ class _ResponsiveCourseGrid extends StatelessWidget {
           for (int c = 0; c < cols; c++) {
             final idx = i + c;
             if (idx < items.length) {
-              rowChildren.add(Expanded(child: _CourseAttendanceCard(item: items[idx], fillHeight: true)));
+              rowChildren.add(Expanded(
+                  child: _CourseAttendanceCard(
+                      item: items[idx], fillHeight: true)));
             } else {
               rowChildren.add(const Expanded(child: SizedBox()));
             }
@@ -836,13 +937,16 @@ class _CourseAttendanceCard extends StatelessWidget {
     final total = item.total;
     final attended = item.attended;
 
-    String hint = 'No lectures taken by professor yet';
+    String hint = item.recordedClasses == 0
+        ? 'No lectures taken by professor yet'
+        : 'No attendance recorded for this student yet';
     if (pct != null && total > 0) {
       if (pct < 75) {
         final needed = ((0.75 * total - attended) / 0.25).ceil().clamp(0, 999);
         hint = 'Need $needed more class${needed == 1 ? '' : 'es'} for 75%';
       } else {
-        final canMiss = ((attended - 0.75 * total) / 0.75).floor().clamp(0, 999);
+        final canMiss =
+            ((attended - 0.75 * total) / 0.75).floor().clamp(0, 999);
         hint = 'Can miss $canMiss more class${canMiss == 1 ? '' : 'es'} safely';
       }
     }
@@ -858,7 +962,8 @@ class _CourseAttendanceCard extends StatelessWidget {
           width: pct != null ? 1.3 : 1,
         ),
         boxShadow: const [
-          BoxShadow(color: Color(0x090F172A), blurRadius: 12, offset: Offset(0, 3)),
+          BoxShadow(
+              color: Color(0x090F172A), blurRadius: 12, offset: Offset(0, 3)),
         ],
       ),
       child: ClipRRect(
@@ -887,7 +992,8 @@ class _CourseAttendanceCard extends StatelessWidget {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 4),
                                   decoration: BoxDecoration(
                                     color: _kInk,
                                     borderRadius: BorderRadius.circular(6),
@@ -904,7 +1010,8 @@ class _CourseAttendanceCard extends StatelessWidget {
                                 ),
                                 const SizedBox(width: 6),
                                 Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 3),
                                   decoration: BoxDecoration(
                                     color: _kPageBg,
                                     borderRadius: BorderRadius.circular(5),
@@ -921,7 +1028,8 @@ class _CourseAttendanceCard extends StatelessWidget {
                               ],
                             ),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3.5),
                               decoration: BoxDecoration(
                                 color: style.bg,
                                 borderRadius: BorderRadius.circular(20),
@@ -930,10 +1038,10 @@ class _CourseAttendanceCard extends StatelessWidget {
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(style.icon, size: 11.5, color: style.text),
-                                  const SizedBox(width: 4),
                                   Text(
-                                    style.label,
+                                    total == 0 && item.recordedClasses > 0
+                                        ? 'No Record Yet'
+                                        : style.label,
                                     style: TextStyle(
                                       fontSize: 10,
                                       fontWeight: FontWeight.w800,
@@ -964,13 +1072,12 @@ class _CourseAttendanceCard extends StatelessWidget {
                       const SizedBox(height: 5),
                       Row(
                         children: [
-                          const Icon(Icons.person_outline_rounded, size: 13, color: Color(0xFF94A3B8)),
-                          const SizedBox(width: 4),
                           Expanded(
                             child: Text(
                               item.prof,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12, color: _kMuted),
+                              style:
+                                  const TextStyle(fontSize: 12, color: _kMuted),
                             ),
                           ),
                         ],
@@ -985,7 +1092,8 @@ class _CourseAttendanceCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 11),
                         decoration: BoxDecoration(
                           color: style.bg,
                           borderRadius: BorderRadius.circular(10),
@@ -998,13 +1106,15 @@ class _CourseAttendanceCard extends StatelessWidget {
                               value: '$total',
                               valueColor: _kInk,
                             ),
-                            Container(width: 1, height: 30, color: style.border),
+                            Container(
+                                width: 1, height: 30, color: style.border),
                             _CourseStatCell(
                               label: 'Attended',
                               value: '$attended',
                               valueColor: _kInk,
                             ),
-                            Container(width: 1, height: 30, color: style.border),
+                            Container(
+                                width: 1, height: 30, color: style.border),
                             _CourseStatCell(
                               label: 'Percentage',
                               value: pctText,
@@ -1014,19 +1124,9 @@ class _CourseAttendanceCard extends StatelessWidget {
                           ],
                         ),
                       ),
-
                       const SizedBox(height: 10),
-
                       Row(
                         children: [
-                          Icon(
-                            total == 0
-                                ? Icons.event_busy_outlined
-                                : ((pct ?? 0) < 75 ? Icons.arrow_upward_rounded : Icons.shield_outlined),
-                            size: 12.5,
-                            color: total == 0 ? _kMuted : style.text,
-                          ),
-                          const SizedBox(width: 5),
                           Expanded(
                             child: Text(
                               hint,
@@ -1127,11 +1227,12 @@ class _EmptyCoursesCard extends StatelessWidget {
           const SizedBox(height: 12),
           const Text(
             'No Courses Found',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: _kInk),
+            style: TextStyle(
+                fontSize: 15, fontWeight: FontWeight.w800, color: _kInk),
           ),
           const SizedBox(height: 6),
           Text(
-            'No courses are registered for $branch – $semester.\nAsk the moderator to import the timetable.',
+            'No courses are registered for $branch – $semester.\nAsk the admin to import the timetable.',
             textAlign: TextAlign.center,
             style: const TextStyle(fontSize: 12.5, color: _kMuted, height: 1.4),
           ),
@@ -1157,11 +1258,13 @@ class _NoMatchingCoursesCard extends StatelessWidget {
       ),
       child: Column(
         children: [
-          const Icon(Icons.filter_list_off_rounded, size: 42, color: Color(0xFFCBD5E1)),
+          const Icon(Icons.filter_list_off_rounded,
+              size: 42, color: Color(0xFFCBD5E1)),
           const SizedBox(height: 10),
           const Text(
             'No matching courses',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: _kInk),
+            style: TextStyle(
+                fontSize: 15, fontWeight: FontWeight.w800, color: _kInk),
           ),
           const SizedBox(height: 6),
           const Text(
@@ -1174,9 +1277,11 @@ class _NoMatchingCoursesCard extends StatelessWidget {
             style: OutlinedButton.styleFrom(
               foregroundColor: _kInk,
               side: const BorderSide(color: _kLine),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8)),
             ),
-            child: const Text('Show All Courses', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            child: const Text('Show All Courses',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
           ),
         ],
       ),

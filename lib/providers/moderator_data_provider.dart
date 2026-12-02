@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:async';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:excel/excel.dart';
 import 'package:archive/archive.dart';
@@ -13,10 +15,100 @@ import '../services/attendance_api_service.dart';
 /// Supports 5 engineering branches: CSE, ECE, EEE, ME, CE.
 class ModeratorDataProvider extends ChangeNotifier {
   final bool persistLocal;
+  final bool cloud;
+  bool cloudReady = false, cloudSaving = false;
+  String? cloudError;
+  String _cloudIdentity = '', _cloudRole = '', _savedCatalog = '';
+  int _cloudVersion = 0, _cloudEpoch = 0;
+  Timer? _saveTimer;
+  final Map<String, String> _courseMappings = {};
+  List<Map<String, String>> _enrollments = [];
+  static const _draftStorage = FlutterSecureStorage();
+
+  Map<String, dynamic> _catalog() => {
+    'courses': _courses, 'professors': _professors, 'students': _students,
+    'crs': _crs, 'mappings': _mappings, 'courseMappings': _courseMappings,
+  };
+
+  Future<void> resetCloud(String identity) async {
+    if (!cloud) return;
+    final epoch = ++_cloudEpoch;
+    _saveTimer?.cancel();
+    _cloudIdentity = identity;
+    cloudReady = cloudSaving = false;
+    cloudError = null;
+    _cloudRole = _savedCatalog = '';
+    _courses.clear(); _students.clear(); _professors.clear(); _crs.clear();
+    _mappings.clear(); _courseMappings.clear(); _enrollments.clear();
+    _attendanceSessions.clear(); localAttendanceTools.clear();
+    super.notifyListeners();
+    if (identity.isEmpty) return;
+    try {
+      final saved = await _draftStorage.read(key: 'cloud_drafts:$identity');
+      if (epoch == _cloudEpoch && saved != null) {
+        localAttendanceTools.addAll(Map<String, dynamic>.from(jsonDecode(saved)));
+      }
+    } catch (_) { /* Draft failure must not prevent loading the shared data. */ }
+  }
+
+  void applyCloudSnapshot(Map result, {bool force = false}) {
+    if (!cloud || (!force && (cloudSaving || cloudError != null))) return;
+    _isLoadingFromStorage = true;
+    fromJson(Map<String, dynamic>.from(result['catalog'] as Map));
+    _cloudVersion = result['catalogVersion'] as int;
+    _cloudRole = result['portalRole'] as String;
+    _savedCatalog = jsonEncode(_catalog());
+    cloudReady = true;
+    cloudError = null;
+    _isLoadingFromStorage = false;
+    super.notifyListeners();
+  }
+
+  Future<void> saveCloudCatalog() async {
+    final epoch = _cloudEpoch;
+    final payload = jsonDecode(jsonEncode(_catalog()));
+    cloudSaving = true;
+    cloudError = null;
+    super.notifyListeners();
+    try {
+      final result = await ApiService.instance.put('/api/cloud-portals/catalog',
+          body: {'version': _cloudVersion, 'catalog': payload});
+      if (epoch != _cloudEpoch) return;
+      applyCloudSnapshot(result as Map, force: true);
+    } catch (error) {
+      if (epoch != _cloudEpoch) return;
+      cloudError = 'Changes have not been saved to the cloud. ${error is ApiException ? error.message : 'Check your connection and retry.'}';
+    } finally {
+      if (epoch == _cloudEpoch) {
+        cloudSaving = false;
+        super.notifyListeners();
+      }
+    }
+  }
+
+  Future<void> reloadCloudCatalog() async {
+    final epoch = _cloudEpoch;
+    final result = await ApiService.instance.get('/api/cloud-portals');
+    if (epoch == _cloudEpoch) applyCloudSnapshot(result as Map, force: true);
+  }
+
+  List<Map<String, String>> coursesForStudent(Map<String, String> student) {
+    final ids = _enrollments.where((e) => e['studentId'] == student['id'])
+        .map((e) => e['courseId']).toSet();
+    return _courses.where((c) => ids.contains(c['id'])).toList();
+  }
+
+  @override
+  void dispose() {
+    _cloudEpoch++;
+    _saveTimer?.cancel();
+    super.dispose();
+  }
   bool _isLoadingFromStorage = false;
   bool _isSeeding = false;
   bool _isBackendSyncEnabled = false;
   Future<void>? _loadFuture;
+  Future<void>? _prototypeFuture;
 
   bool get isBackendSyncEnabled => _isBackendSyncEnabled;
   void setBackendSync(bool enabled) {
@@ -24,6 +116,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   ModeratorDataProvider({
+    this.cloud = false,
     this.persistLocal = true,
     bool seedDefaults = true,
     bool loadFromStorageOnStart = true,
@@ -53,48 +146,72 @@ class ModeratorDataProvider extends ChangeNotifier {
     return clean;
   }
 
+  static String normalizeSemester(String value) {
+    final clean = value.trim().toUpperCase();
+    const romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+    for (var i = 0; i < romans.length; i++) {
+      if ([romans[i], '${romans[i]} SEM', '${i + 1}', 'SEM ${i + 1}', 'SEMESTER ${i + 1}'].contains(clean)) return '${i + 1}';
+    }
+    return clean;
+  }
+
+  static bool sameClass(Map a, Map b) =>
+      normalizeBranch('${a['branch'] ?? ''}') == normalizeBranch('${b['branch'] ?? ''}') &&
+      normalizeSemester('${a['semester'] ?? ''}') == normalizeSemester('${b['semester'] ?? ''}');
+
+  /// One-time prototype migration; keep real CRs and never resurrect deleted CRs.
+  void initializeDemoClassCRs() {
+    for (final course in _courses) {
+      final branch = normalizeBranch(course['branch'] ?? '');
+      final semester = normalizeSemester(course['semester'] ?? '');
+      if (!supportedBranches.contains(branch) || semester.isEmpty) continue;
+      final key = 'demo_class_cr_v2:$branch:$semester';
+      if (localAttendanceTools[key] == true) continue;
+      if (!_crs.any((cr) => sameClass(cr, course))) {
+        final token = semester.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+        addCR('demo.cr.${branch.toLowerCase()}$token@nitgoa.ac.in',
+            name: 'Demo CR · $branch ${course['semester']}', branch: branch, semester: course['semester']);
+      }
+      localAttendanceTools[key] = true;
+    }
+    notifyListeners();
+  }
+
   // ── Helper to derive branch (avoids course code prefix logic separating courses) ──
   static String deriveBranch(String code, {String defaultBranch = 'ECE'}) {
     return defaultBranch;
   }
 
   // ── Helper to detect semester from text/label ──
-  static String? detectSemesterFromText(String text) {
-    final t = text.trim();
+  static String? detectSemesterFromText(String text, {String? year}) {
+    final t = text.trim().toLowerCase();
     if (t.isEmpty) return null;
-    final lower = t.toLowerCase();
-
-    // Must look like a semester header or designation
-    // e.g. "BTech, VI Sem", "VI Sem", "Semester 6", "M.Tech", "4th Sem", "IV Sem"
-    if (lower.contains('m.tech') || lower.contains('mtech') || lower.contains('m tech')) return 'M.Tech';
-    if (lower.contains('open') && lower.contains('elective')) return 'Open Elective';
-
-    final hasSemKeyword = lower.contains('sem') || lower.contains('btech') || lower.contains('b.tech') || lower.contains('year');
-
-    // Check VIII
-    if (RegExp(r'\b(viii|8th)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('8') || lower.contains('viii')))) return 'VIII Sem';
-
-    // Check VII
-    if (RegExp(r'\b(vii|7th)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('7') || lower.contains('vii')))) return 'VII Sem';
-
-    // Check VI
-    if (RegExp(r'\b(vi|6th)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('6') || lower.contains('vi')))) return 'VI Sem';
-
-    // Check IV
-    if (RegExp(r'\b(iv|4th)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('4') || lower.contains('iv')))) return 'IV Sem';
-
-    // Check V
-    if (RegExp(r'\b(5th)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('5') || RegExp(r'\bv\b').hasMatch(lower)))) return 'V Sem';
-
-    // Check III
-    if (RegExp(r'\b(iii|3rd)\b').hasMatch(lower) || (hasSemKeyword && (lower.contains('3') || lower.contains('iii')))) return 'III Sem';
-
-    // Standalone Roman numerals with Sem or strict Sem label
-    if (lower == 'vi sem' || lower == 'sem vi' || lower == 'semester vi' || lower == 'sem 6' || lower == 'vi') return 'VI Sem';
-    if (lower == 'iv sem' || lower == 'sem iv' || lower == 'semester iv' || lower == 'sem 4' || lower == 'iv') return 'IV Sem';
-    if (lower == 'viii sem' || lower == 'sem viii' || lower == 'semester viii' || lower == 'sem 8' || lower == 'viii') return 'VIII Sem';
-
+    if (t.contains('m.tech') || t.contains('mtech') || t.contains('m tech')) return 'M.Tech';
+    if (t.contains('open') && t.contains('elective')) return 'Open Elective';
+    const romans = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+    final parity = RegExp(r'\b(odd|even)\b').firstMatch(t);
+    if (parity != null) {
+      final embedded = RegExp(r'\b([1-4])(?:st|nd|rd|th)?\s*year\b|\byear\s*([1-4])\b').firstMatch(t);
+      final value = embedded?.group(1) ?? embedded?.group(2) ?? year ?? '';
+      final match = RegExp(r'^(?:year\s*)?([1-4])(?:st|nd|rd|th)?(?:\s*year)?$', caseSensitive: false).firstMatch(value.trim());
+      if (match == null) return null;
+      final semester = int.parse(match.group(1)!) * 2 - (parity.group(1) == 'odd' ? 1 : 0);
+      return '${romans[semester]} Sem';
+    }
+    final clean = t.replaceAll(RegExp(r'\b(?:b\.?tech|semester|sem)\b'), '').replaceAll(',', '').trim();
+    for (var i = 1; i <= 8; i++) {
+      if (clean == romans[i].toLowerCase() || RegExp('^$i(st|nd|rd|th)?\$').hasMatch(clean)) return '${romans[i]} Sem';
+    }
     return null;
+  }
+
+  String _importSemester(String label, String year, String fallback) {
+    final source = label.trim().isEmpty ? fallback : label;
+    final result = detectSemesterFromText(source, year: year);
+    if (cloud && result == null) {
+      throw FormatException('Specify semester I–VIII, or Odd/Even plus a Year (1–4) column. Found: $source');
+    }
+    return result ?? source;
   }
 
   // ── Helper to derive semester from code ──
@@ -130,6 +247,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   void addCourse(
     String name,
     String code, {
+    String? courseId,
     String? branch,
     String? semester,
     String type = 'Theory',
@@ -147,8 +265,11 @@ class ModeratorDataProvider extends ChangeNotifier {
         : deriveSemester(cleanCode);
 
     // Remove existing if duplicate code in the same branch
-    _courses.removeWhere((c) => c['code'] == cleanCode && c['branch'] == determinedBranch);
+    final existing = _courses.where((c) => c['code'] == cleanCode && c['branch'] == determinedBranch && (!cloud || c['semester'] == determinedSemester)).firstOrNull;
+    _courses.removeWhere((c) => c['code'] == cleanCode && c['branch'] == determinedBranch && (!cloud || c['semester'] == determinedSemester));
     _courses.add({
+      if (existing != null) ...existing,
+      if (courseId != null) 'id': courseId,
       'code': cleanCode,
       'name': cleanName,
       'branch': determinedBranch,
@@ -169,13 +290,14 @@ class ModeratorDataProvider extends ChangeNotifier {
 
   void updateCourse(
     String oldCode, {
+    String? courseId,
     required String newCode,
     required String newName,
     String? newBranch,
     required String newSemester,
     required String newType,
   }) {
-    final idx = _courses.indexWhere((c) => c['code'] == oldCode);
+    final idx = _courses.indexWhere((c) => courseId != null ? c['id'] == courseId : c['code'] == oldCode);
     if (idx != -1) {
       final cleanNewCode = newCode.trim().toUpperCase();
       final mapping = _mappings.remove(oldCode);
@@ -188,6 +310,7 @@ class ModeratorDataProvider extends ChangeNotifier {
       final determinedSemester = (detectSemesterFromText(newSemester) ?? newSemester.trim());
 
       _courses[idx] = {
+        ..._courses[idx],
         'code': cleanNewCode,
         'name': newName.trim(),
         'branch': determinedBranch,
@@ -208,9 +331,9 @@ class ModeratorDataProvider extends ChangeNotifier {
     }
   }
 
-  void removeCourse(String code) {
+  void removeCourse(String code, {String? courseId}) {
     _mappings.remove(code);
-    _courses.removeWhere((c) => c['code'] == code);
+    _courses.removeWhere((c) => courseId != null ? c['id'] == courseId : c['code'] == code);
     if (_isBackendSyncEnabled && !_isSeeding && !_isLoadingFromStorage) {
       CourseApiService.instance.deleteCourse(code).catchError((_) {});
     }
@@ -254,6 +377,14 @@ class ModeratorDataProvider extends ChangeNotifier {
   void addProfessorEmail(String email) => addProfessor(email);
 
   void removeProfessor(String email) {
+    if (cloud) {
+      final name = getProfessorNameByEmail(email);
+      for (final mapping in [_mappings, _courseMappings]) {
+        for (final key in mapping.keys.toList()) {
+          mapping[key] = mapping[key]!.split(',').where((v) => v.trim() != name && v.trim() != email).join(', ');
+        }
+      }
+    }
     _mappings.removeWhere((_, profIdentifier) => profIdentifier.contains(email));
     _professors.removeWhere((p) => p['email'] == email);
     notifyListeners();
@@ -274,6 +405,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   /// Local prototype identity lookup. Ambiguous first names never select a faculty member.
   String? resolveLocalProfessor(String email) {
     final clean = email.trim().toLowerCase();
+    if (cloud) return isProfessorEmail(clean) ? clean : null;
     final username = clean.split('@').first;
     if (RegExp(r'^\d{2}[a-z]{2,3}\d+$').hasMatch(username)) return null;
     if (clean == 'hackathon1379@gmail.com') {
@@ -292,8 +424,12 @@ class ModeratorDataProvider extends ChangeNotifier {
     return matches.length == 1 ? matches.single['email'] : null;
   }
 
-  Future<void> initializeLocalPrototype() async {
+  Future<void> initializeLocalPrototype() => _prototypeFuture ??= _initializePrototype();
+
+  Future<void> _initializePrototype() async {
+    if (cloud) return;
     await loadFromStorage();
+    initializeDemoClassCRs();
     final match = _professors.where((p) =>
         (p['name'] ?? '').toLowerCase().contains('anirban')).toList();
     if (match.length == 1) {
@@ -302,9 +438,16 @@ class ModeratorDataProvider extends ChangeNotifier {
     }
   }
 
-  Future<bool> flushLocalState() => LocalStorageService.saveState(toJson());
+  Future<bool> flushLocalState() => persistLocal ? LocalStorageService.saveState(toJson()) : Future.value(true);
+
+  void applyPhoneSnapshot(Map<String, dynamic> snapshot) {
+    fromJson(snapshot);
+    notifyListeners();
+  }
 
   void registerLocalStudent(String email, String verifiedName) {
+    if (cloud) return;
+    if (portalRoleForEmail(email) == 'moderator' || portalRoleForEmail(email) == 'admin') return;
     final roll = email.split('@').first.toUpperCase();
     final match = RegExp(r'^\d{2}([A-Z]{2,3})\d+$').firstMatch(roll);
     if (match == null || _students.any((s) => s['roll'] == roll)) return;
@@ -315,7 +458,8 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   void ensureLocalDemoRoster(Map<String, String> course) {
-    if (_students.any((s) => s['branch'] == course['branch'] && s['semester'] == course['semester'])) return;
+    if (cloud) return;
+    if (_students.any((s) => sameClass(s, course))) return;
     const names = ['Aarav Deshmukh', 'Aditi Naik', 'Bhavesh Singh', 'Chinmay Patil', 'Diya Kamat', 'Harshit Vernekar'];
     for (var i = 0; i < names.length; i++) {
       _students.add({'roll': 'DEMO-${course['code']}-${i + 1}', 'name': names[i],
@@ -325,8 +469,47 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   final Map<String, dynamic> localAttendanceTools = {};
+  String? portalRoleForEmail(String email) {
+    final account = email.trim().toLowerCase();
+    if (account == 'sparshraul2@gmail.com') return 'developer';
+    final roles = localAttendanceTools['portal_roles_v1'];
+    final role = roles is Map ? roles[account] : null;
+    return role == 'moderator' || role == 'admin' ? role as String : null;
+  }
+
+  Future<bool> setModeratorAccess(String actor, String email, bool enabled) async {
+    if (!['admin', 'developer'].contains(portalRoleForEmail(actor))) {
+      throw Exception('Only an admin can manage moderator access.');
+    }
+    final account = email.trim().toLowerCase();
+    if (!RegExp(r'^[^@\s]+@nitgoa\.ac\.in$').hasMatch(account)) {
+      throw Exception('Use the moderator’s @nitgoa.ac.in Google account.');
+    }
+    if (account == actor.trim().toLowerCase() || portalRoleForEmail(account) == 'admin') {
+      throw Exception('An admin account cannot be changed here.');
+    }
+    final roles = Map<String, dynamic>.from(localAttendanceTools['portal_roles_v1'] as Map? ?? {});
+    if (enabled) { roles[account] = 'moderator'; } else { roles.remove(account); }
+    final previous = localAttendanceTools['portal_roles_v1'];
+    localAttendanceTools['portal_roles_v1'] = roles;
+    final saved = await flushLocalState();
+    if (!saved) {
+      if (previous == null) { localAttendanceTools.remove('portal_roles_v1'); }
+      else { localAttendanceTools['portal_roles_v1'] = previous; }
+    }
+    notifyListeners();
+    return saved;
+  }
   Future<bool> saveLocalTool(String key, dynamic value) async {
     localAttendanceTools[key] = value;
+    if (cloud) {
+      try {
+        await _draftStorage.write(key: 'cloud_drafts:$_cloudIdentity',
+            value: jsonEncode(localAttendanceTools));
+        super.notifyListeners();
+        return true;
+      } catch (_) { return false; }
+    }
     notifyListeners();
     return flushLocalState();
   }
@@ -395,7 +578,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   final Map<String, String> _mappings = {};
   Map<String, String> get mappings => Map.unmodifiable(_mappings);
 
-  void assignProfessor(String courseCode, String professorNameOrEmail) {
+  void assignProfessor(String courseCode, String professorNameOrEmail, {String? courseId}) {
     var cleaned = professorNameOrEmail.trim();
     if (cleaned.contains('(') && cleaned.endsWith(')')) {
       final namePart = cleaned.substring(0, cleaned.indexOf('(')).trim();
@@ -406,6 +589,9 @@ class ModeratorDataProvider extends ChangeNotifier {
       cleaned = getProfessorNameByEmail(cleaned) ?? extractNameFromEmail(cleaned);
     }
     _mappings[courseCode.trim().toUpperCase()] = cleaned;
+    for (final c in _courses.where((c) => courseId != null ? c['id'] == courseId : c['code'] == courseCode.trim().toUpperCase())) {
+      if (c['id'] != null) _courseMappings[c['id']!] = cleaned;
+    }
     if (_isBackendSyncEnabled && !_isSeeding && !_isLoadingFromStorage) {
       CourseApiService.instance.assignProfessor(
         courseCode: courseCode,
@@ -415,9 +601,13 @@ class ModeratorDataProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool isCourseAssignedToProfessor(String courseCode, String email) {
-    final assigned = getProfessorForCourse(courseCode);
+  bool isCourseAssignedToProfessor(String courseCode, String email, {String? courseId}) {
+    final assigned = getProfessorForCourse(courseCode, courseId: courseId);
     if (assigned == null || email.trim().isEmpty) return false;
+    if (cloud) {
+      final tokens = assigned.split(',').map((s) => s.trim().toLowerCase());
+      return tokens.contains(email.toLowerCase()) || tokens.contains(getProfessorNameByEmail(email)?.toLowerCase());
+    }
     final assignedClean = assigned.trim().toLowerCase();
     final emailClean = email.trim().toLowerCase();
     if (assignedClean.contains(emailClean) || emailClean.contains(assignedClean)) return true;
@@ -439,13 +629,16 @@ class ModeratorDataProvider extends ChangeNotifier {
     return false;
   }
 
-  void removeAssignment(String courseCode) {
+  void removeAssignment(String courseCode, {String? courseId}) {
+    for (final c in _courses.where((c) => courseId != null ? c['id'] == courseId : c['code'] == courseCode.trim().toUpperCase())) {
+      if (c['id'] != null) _courseMappings[c['id']!] = '';
+    }
     _mappings.remove(courseCode.trim().toUpperCase());
     notifyListeners();
   }
 
-  String? getProfessorForCourse(String courseCode) =>
-      _mappings[courseCode.trim().toUpperCase()];
+  String? getProfessorForCourse(String courseCode, {String? courseId}) =>
+      courseId != null ? _courseMappings[courseId] : _mappings[courseCode.trim().toUpperCase()];
 
   List<Map<String, String>> get unassignedCourses =>
       _courses.where((c) => !_mappings.containsKey(c['code'])).toList();
@@ -460,7 +653,20 @@ class ModeratorDataProvider extends ChangeNotifier {
   final List<Map<String, String>> _students = [];
   List<Map<String, String>> get students => List.unmodifiable(_students);
 
-  List<Map<String, String>> getStudentsForCourse(String courseCode) {
+  void saveStudent(Map<String, String> row, {required bool isCr}) {
+    _students.removeWhere((s) => row['id'] != null ? s['id'] == row['id'] : s['email'] == row['email']);
+    _students.add(Map<String, String>.from(row));
+    _crs.removeWhere((s) => row['id'] != null ? s['id'] == row['id'] : s['email'] == row['email']);
+    if (isCr) _crs.add(Map<String, String>.from(row));
+    notifyListeners();
+  }
+
+  List<Map<String, String>> getStudentsForCourse(String courseCode, {String? courseId}) {
+    if (cloud) {
+      final id = courseId ?? _courses.where((c) => c['code'] == courseCode).firstOrNull?['id'];
+      final ids = _enrollments.where((e) => e['courseId'] == id).map((e) => e['studentId']).toSet();
+      return _students.where((s) => ids.contains(s['id'])).toList();
+    }
     final course = _courses.firstWhere(
       (c) => c['code'] == courseCode,
       orElse: () => {},
@@ -473,7 +679,7 @@ class ModeratorDataProvider extends ChangeNotifier {
     final matched = _students.where((s) {
       final sBranch = s['branch'] ?? '';
       final sSem = s['semester'] ?? '';
-      return (branch == 'General' || sBranch == branch) && sSem == sem;
+      return (branch == 'General' || normalizeBranch(sBranch) == normalizeBranch(branch)) && normalizeSemester(sSem) == normalizeSemester(sem);
     }).toList();
 
     if (matched.isNotEmpty) return matched;
@@ -487,6 +693,22 @@ class ModeratorDataProvider extends ChangeNotifier {
   // ═══════════════════════════════════════════════════════════
   final List<Map<String, dynamic>> _attendanceSessions = [];
   List<Map<String, dynamic>> get attendanceSessions => List.unmodifiable(_attendanceSessions);
+
+  void applySharedAttendance(List<dynamic> sessions) {
+    bool changed = false;
+    for (final raw in sessions) {
+      final session = Map<String, dynamic>.from(raw as Map);
+      session['timestamp'] = DateTime.parse(session['timestamp'] as String);
+      final index = _attendanceSessions.indexWhere((s) => s['id'] == session['id']);
+      if (index >= 0 && (_attendanceSessions[index]['version'] as int? ?? 0) > (session['version'] as int? ?? 0)) { continue; }
+      if (index >= 0 && _attendanceSessions[index]['version'] == session['version'] &&
+          _attendanceSessions[index]['timestamp'] == session['timestamp']) { continue; }
+      if (index >= 0) { _attendanceSessions[index] = session; }
+      else { _attendanceSessions.add(session); }
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
 
   void recordAttendance({
     required String courseCode,
@@ -527,9 +749,9 @@ class ModeratorDataProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  List<Map<String, dynamic>> getSessionsForCourse(String courseCode) {
+  List<Map<String, dynamic>> getSessionsForCourse(String courseCode, {String? courseId}) {
     return _attendanceSessions
-        .where((s) => s['courseCode'] == courseCode)
+        .where((s) => courseId != null ? s['courseId'] == courseId : s['courseCode'] == courseCode)
         .toList()
       ..sort((a, b) => (b['timestamp'] as DateTime).compareTo(a['timestamp'] as DateTime));
   }
@@ -637,6 +859,32 @@ class ModeratorDataProvider extends ChangeNotifier {
     return normalizeBranch(fallbackBranch);
   }
 
+  int _prepareCloudFaculty(List<Map<String, String>> rows) {
+    final additions = <Map<String, String>>[];
+    var assigned = 0;
+    for (final row in rows) {
+      final name = (row['coordinator'] ?? '').trim();
+      final email = (row['facultyEmail'] ?? '').trim().toLowerCase();
+      if (name.isEmpty && email.isEmpty) continue;
+      final matches = [..._professors, ...additions].where((p) => email.isNotEmpty
+          ? p['email'] == email
+          : CourseMatcherService.normalizeProfName(p['name'] ?? '').toLowerCase() == CourseMatcherService.normalizeProfName(name).toLowerCase()).toList();
+      if (matches.length == 1) {
+        row['professor'] = matches.single['name']!;
+      } else if (matches.isEmpty && name.isNotEmpty && RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email)) {
+        additions.add({'name': name, 'email': email, 'department': row['branch']!});
+        row['professor'] = name;
+      } else {
+        throw FormatException('Register $name with their Google email in Admin first, or add a Faculty Email column to the import.');
+      }
+      assigned++;
+    }
+    for (final p in additions) {
+      addProfessor(p['email']!, name: p['name'], department: p['department']);
+    }
+    return assigned;
+  }
+
   int assignImportedFaculty(List<Map<String, String>> rawCourses, String targetBranch) {
     int profsAssigned = 0;
     final unassignedCourses = <Map<String, String>>[];
@@ -714,8 +962,10 @@ class ModeratorDataProvider extends ChangeNotifier {
     int nameIdx = -1;
     int branchIdx = -1;
     int semIdx = -1;
+    int yearIdx = -1;
     int typeIdx = -1;
     int profIdx = -1;
+    int profEmailIdx = -1;
     int slIdx = -1;
 
     for (int i = 0; i < headers.length; i++) {
@@ -724,11 +974,17 @@ class ModeratorDataProvider extends ChangeNotifier {
         slIdx = i;
       } else if (codeIdx == -1 && (h.contains('code') || h == 'sub code' || h == 'course_code')) {
         codeIdx = i;
+      } else if (profEmailIdx == -1 && h.contains('email')) {
+        profEmailIdx = i;
+      } else if (profIdx == -1 && (h.contains('prof') || h.contains('faculty') || h.contains('teacher') || h.contains('instructor'))) {
+        profIdx = i;
       } else if (nameIdx == -1 && (h.contains('name') || h.contains('title') || h.contains('subject') || h == 'course')) {
         nameIdx = i;
       } else if (branchIdx == -1 && (h.contains('branch') || h.contains('dept') || h.contains('department'))) {
         branchIdx = i;
-      } else if (semIdx == -1 && (h.contains('sem') || h.contains('year') || h.contains('program'))) {
+      } else if (yearIdx == -1 && h.contains('year')) {
+        yearIdx = i;
+      } else if (semIdx == -1 && (h.contains('sem') || h.contains('program'))) {
         semIdx = i;
       } else if (typeIdx == -1 && (h.contains('type') || h == 'l-t-p' || h == 'category')) {
         typeIdx = i;
@@ -743,7 +999,7 @@ class ModeratorDataProvider extends ChangeNotifier {
     int coursesAdded = 0;
     final rawCourses = <Map<String, String>>[];
 
-    String currentSemester = 'VI Sem';
+    String currentSemester = cloud ? '' : 'VI Sem';
     final detectedFileBranch = detectBranchFromLines(lines);
     final targetBranch = (defaultBranch != null && defaultBranch.trim().isNotEmpty && defaultBranch != 'Auto-detect')
         ? defaultBranch.trim().toUpperCase()
@@ -754,8 +1010,9 @@ class ModeratorDataProvider extends ChangeNotifier {
 
       // Check if any non-name/non-code cell in this row indicates a semester change (e.g. "BTech, VI Sem")
       for (int c = 0; c < cells.length; c++) {
-        if (c == nameIdx || c == codeIdx || c == profIdx || c == slIdx) continue;
-        final detected = detectSemesterFromText(cells[c]);
+        if (c == nameIdx || c == codeIdx || c == profIdx || c == slIdx || c == yearIdx) continue;
+        if (c != semIdx && RegExp(r'^[1-8](?:st|nd|rd|th)?$', caseSensitive: false).hasMatch(cells[c].trim())) continue;
+        final detected = detectSemesterFromText(cells[c], year: yearIdx >= 0 && yearIdx < cells.length ? cells[yearIdx] : null);
         if (detected != null) {
           currentSemester = detected;
           break;
@@ -778,17 +1035,22 @@ class ModeratorDataProvider extends ChangeNotifier {
             : 'Course $code';
 
         final cellBranch = (branchIdx != -1 && branchIdx < cells.length) ? cells[branchIdx] : null;
-        final branch = resolveCourseBranch(code, cellBranch: cellBranch, fallbackBranch: targetBranch);
+        final branch = cloud && (cellBranch == null || cellBranch.trim().isEmpty)
+            ? normalizeBranch(targetBranch)
+            : resolveCourseBranch(code, cellBranch: cellBranch, fallbackBranch: targetBranch);
 
-        final sem = (semIdx != -1 && semIdx < cells.length && cells[semIdx].isNotEmpty)
-            ? (detectSemesterFromText(cells[semIdx]) ?? cells[semIdx])
-            : currentSemester;
+        final sem = _importSemester(
+            semIdx >= 0 && semIdx < cells.length ? cells[semIdx] : '',
+            yearIdx >= 0 && yearIdx < cells.length ? cells[yearIdx] : '', currentSemester);
 
-        final type = (typeIdx != -1 && typeIdx < cells.length && cells[typeIdx].isNotEmpty)
+        final rawType = (typeIdx != -1 && typeIdx < cells.length && cells[typeIdx].isNotEmpty)
             ? cells[typeIdx]
-            : 'Theory';
+            : '';
+        final ltp = RegExp(r'^([0-9]+)\s*-\s*([0-9]+)\s*-\s*([0-9]+)$').firstMatch(rawType);
+        final type = cloud && ltp != null
+            ? (int.parse(ltp.group(3)!) > 0 ? 'Practical' : 'Theory')
+            : rawType.isNotEmpty ? rawType : RegExp(r'\blab(?:oratory)?\b', caseSensitive: false).hasMatch(name) ? 'Practical' : 'Theory';
 
-        addCourse(name, code, branch: branch, semester: sem, type: type);
         coursesAdded++;
 
         final profValue = (profIdx != -1 && profIdx < cells.length) ? cells[profIdx].trim() : '';
@@ -799,16 +1061,26 @@ class ModeratorDataProvider extends ChangeNotifier {
           'semester': sem,
           'type': type,
           'coordinator': profValue,
+          'facultyEmail': profEmailIdx >= 0 && profEmailIdx < cells.length ? cells[profEmailIdx].trim().toLowerCase() : '',
         });
       }
     }
 
-    final profsAdded = assignImportedFaculty(rawCourses, targetBranch);
+    final profsAdded = cloud ? _prepareCloudFaculty(rawCourses) : 0;
+    for (final row in rawCourses) {
+      addCourse(row['name']!, row['code']!, branch: row['branch'], semester: row['semester'], type: row['type']!);
+      if (cloud && row['professor'] != null) {
+        final course = _courses.firstWhere((c) => c['code'] == row['code'] && c['branch'] == row['branch'] && c['semester'] == row['semester']);
+        course['professor'] = row['professor']!;
+        if (course['id'] != null) _courseMappings[course['id']!] = row['professor']!;
+      }
+    }
+    final localProfsAdded = cloud ? 0 : assignImportedFaculty(rawCourses, targetBranch);
     if (_isBackendSyncEnabled && rawCourses.isNotEmpty) {
       CourseApiService.instance.bulkSyncCourses(rawCourses).catchError((_) => <String, dynamic>{});
     }
     notifyListeners();
-    return {'courses': coursesAdded, 'professors': profsAdded};
+    return {'courses': coursesAdded, 'professors': profsAdded + localProfsAdded};
   }
 
   static int _colLetterToIndex(String ref) {
@@ -936,8 +1208,10 @@ class ModeratorDataProvider extends ChangeNotifier {
     int nameIdx = -1;
     int branchIdx = -1;
     int semIdx = -1;
+    int yearIdx = -1;
     int typeIdx = -1;
     int profIdx = -1;
+    int profEmailIdx = -1;
     int slIdx = -1;
 
     for (int i = 0; i < headers.length; i++) {
@@ -946,11 +1220,17 @@ class ModeratorDataProvider extends ChangeNotifier {
         slIdx = i;
       } else if (codeIdx == -1 && (h.contains('code') || h.contains('sub code') || h.contains('course_code'))) {
         codeIdx = i;
+      } else if (profEmailIdx == -1 && h.contains('email')) {
+        profEmailIdx = i;
+      } else if (profIdx == -1 && (h.contains('prof') || h.contains('faculty') || h.contains('teacher') || h.contains('instructor'))) {
+        profIdx = i;
       } else if (nameIdx == -1 && (h.contains('name') || h.contains('title') || h.contains('subject') || h.contains('course name'))) {
         nameIdx = i;
       } else if (branchIdx == -1 && (h.contains('branch') || h.contains('dept') || h.contains('department'))) {
         branchIdx = i;
-      } else if (semIdx == -1 && (h.contains('sem') || h.contains('year') || h.contains('program'))) {
+      } else if (yearIdx == -1 && h.contains('year')) {
+        yearIdx = i;
+      } else if (semIdx == -1 && (h.contains('sem') || h.contains('program'))) {
         semIdx = i;
       } else if (typeIdx == -1 && (h.contains('type') || h == 'l-t-p' || h == 'category')) {
         typeIdx = i;
@@ -963,7 +1243,7 @@ class ModeratorDataProvider extends ChangeNotifier {
     if (nameIdx == -1 && headers.length > 2) nameIdx = 2;
 
     final rawCourses = <Map<String, String>>[];
-    String currentSemester = 'VI Sem';
+    String currentSemester = cloud ? '' : 'VI Sem';
 
     final detectedFileBranch = detectBranchFromLines(rows.take(15).map((r) => r.join(' ')));
     String targetBranch = (defaultBranch != null && defaultBranch.trim().isNotEmpty && defaultBranch != 'Auto-detect')
@@ -993,8 +1273,9 @@ class ModeratorDataProvider extends ChangeNotifier {
 
       // Check if any non-name/non-code cell in this row indicates a semester change (e.g. "BTech, VI Sem")
       for (int c = 0; c < cells.length; c++) {
-        if (c == nameIdx || c == codeIdx || c == profIdx || c == slIdx) continue;
-        final detected = detectSemesterFromText(cells[c]);
+        if (c == nameIdx || c == codeIdx || c == profIdx || c == slIdx || c == yearIdx) continue;
+        if (c != semIdx && RegExp(r'^[1-8](?:st|nd|rd|th)?$', caseSensitive: false).hasMatch(cells[c].trim())) continue;
+        final detected = detectSemesterFromText(cells[c], year: yearIdx >= 0 && yearIdx < cells.length ? cells[yearIdx] : null);
         if (detected != null) {
           currentSemester = detected;
           break;
@@ -1020,17 +1301,22 @@ class ModeratorDataProvider extends ChangeNotifier {
         final cellBranch = (branchIdx != -1 && branchIdx < cells.length && cells[branchIdx].isNotEmpty && !cells[branchIdx].toLowerCase().contains('sem'))
             ? cells[branchIdx]
             : null;
-        final branch = resolveCourseBranch(code, cellBranch: cellBranch, fallbackBranch: targetBranch);
+        final branch = cloud && (cellBranch == null || cellBranch.trim().isEmpty)
+            ? normalizeBranch(targetBranch)
+            : resolveCourseBranch(code, cellBranch: cellBranch, fallbackBranch: targetBranch);
 
-        final sem = (semIdx != -1 && semIdx < cells.length && cells[semIdx].isNotEmpty && detectSemesterFromText(cells[semIdx]) != null)
-            ? detectSemesterFromText(cells[semIdx])!
-            : currentSemester;
+        final sem = _importSemester(
+            semIdx >= 0 && semIdx < cells.length ? cells[semIdx] : '',
+            yearIdx >= 0 && yearIdx < cells.length ? cells[yearIdx] : '', currentSemester);
 
-        final type = (typeIdx != -1 && typeIdx < cells.length && cells[typeIdx].isNotEmpty)
+        final rawType = (typeIdx != -1 && typeIdx < cells.length && cells[typeIdx].isNotEmpty)
             ? cells[typeIdx]
-            : 'Theory';
+            : '';
+        final ltp = RegExp(r'^([0-9]+)\s*-\s*([0-9]+)\s*-\s*([0-9]+)$').firstMatch(rawType);
+        final type = cloud && ltp != null
+            ? (int.parse(ltp.group(3)!) > 0 ? 'Practical' : 'Theory')
+            : rawType.isNotEmpty ? rawType : RegExp(r'\blab(?:oratory)?\b', caseSensitive: false).hasMatch(name) ? 'Practical' : 'Theory';
 
-        addCourse(name, code, branch: branch, semester: sem, type: type);
         coursesAdded++;
 
         final profValue = (profIdx != -1 && profIdx < cells.length) ? cells[profIdx].trim() : '';
@@ -1041,16 +1327,26 @@ class ModeratorDataProvider extends ChangeNotifier {
           'semester': sem,
           'type': type,
           'coordinator': profValue,
+          'facultyEmail': profEmailIdx >= 0 && profEmailIdx < cells.length ? cells[profEmailIdx].trim().toLowerCase() : '',
         });
       }
     }
 
-    final profsAdded = assignImportedFaculty(rawCourses, targetBranch);
+    final profsAdded = cloud ? _prepareCloudFaculty(rawCourses) : 0;
+    for (final row in rawCourses) {
+      addCourse(row['name']!, row['code']!, branch: row['branch'], semester: row['semester'], type: row['type']!);
+      if (cloud && row['professor'] != null) {
+        final course = _courses.firstWhere((c) => c['code'] == row['code'] && c['branch'] == row['branch'] && c['semester'] == row['semester']);
+        course['professor'] = row['professor']!;
+        if (course['id'] != null) _courseMappings[course['id']!] = row['professor']!;
+      }
+    }
+    final localProfsAdded = cloud ? 0 : assignImportedFaculty(rawCourses, targetBranch);
     if (_isBackendSyncEnabled && rawCourses.isNotEmpty) {
       CourseApiService.instance.bulkSyncCourses(rawCourses).catchError((_) => <String, dynamic>{});
     }
     notifyListeners();
-    return {'courses': coursesAdded, 'professors': profsAdded};
+    return {'courses': coursesAdded, 'professors': profsAdded + localProfsAdded};
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -1067,11 +1363,22 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   void _persist() {
+    if (cloud) {
+      if (!cloudReady || cloudSaving || cloudError != null ||
+          !['admin', 'developer'].contains(_cloudRole) || jsonEncode(_catalog()) == _savedCatalog) { return; }
+      cloudSaving = true;
+      _saveTimer?.cancel();
+      _saveTimer = Timer(Duration.zero, saveCloudCatalog);
+      scheduleMicrotask(() => super.notifyListeners());
+      return;
+    }
     if (persistLocal) LocalStorageService.saveState(toJson());
   }
 
   Map<String, dynamic> toJson() {
     return {
+      if (cloud) 'courseMappings': _courseMappings,
+      if (cloud) 'enrollments': _enrollments,
       'courses': _courses,
       'professors': _professors,
       'crs': _crs,
@@ -1092,6 +1399,12 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   void fromJson(Map<String, dynamic> json) {
+    if (json['courseMappings'] is Map) {
+      _courseMappings..clear()..addAll(Map<String, String>.from(json['courseMappings']));
+    }
+    if (json['enrollments'] is List) {
+      _enrollments = [for (final row in json['enrollments']) Map<String, String>.from(row)];
+    }
     if (json['courses'] is List) {
       _courses.clear();
       for (final c in json['courses'] as List) {
@@ -1109,7 +1422,7 @@ class ModeratorDataProvider extends ChangeNotifier {
           final name = profMap['name'] ?? '';
           final officialDept = CourseMatcherService.getDepartmentForFaculty(name) ??
               CourseMatcherService.getDepartmentForFaculty(profMap['email'] ?? '');
-          if (officialDept != null && officialDept.isNotEmpty) {
+          if (!cloud && officialDept != null && officialDept.isNotEmpty) {
             profMap['department'] = officialDept;
           }
           _professors.add(profMap);
@@ -1131,7 +1444,7 @@ class ModeratorDataProvider extends ChangeNotifier {
       for (final entry in (json['mappings'] as Map).entries) {
         final code = entry.key.toString().toUpperCase();
         var prof = entry.value?.toString() ?? '';
-        if (code == 'CS655' && (prof.contains('Najiya') || prof.isEmpty)) {
+        if (!cloud && code == 'CS655' && (prof.contains('Najiya') || prof.isEmpty)) {
           prof = 'Dr. Pravati Swain';
         }
         _mappings[code] = prof;
@@ -1160,6 +1473,7 @@ class ModeratorDataProvider extends ChangeNotifier {
           final ts = tsStr != null ? DateTime.tryParse(tsStr) ?? DateTime.now() : DateTime.now();
 
           _attendanceSessions.add({
+            ...Map<String, dynamic>.from(s),
             'id': s['id']?.toString() ?? '',
             'courseCode': s['courseCode']?.toString() ?? '',
             'date': s['date']?.toString() ?? '',
@@ -1177,6 +1491,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   Future<void> loadFromStorage() async {
+    if (cloud) return;
     if (_loadFuture != null) {
       await _loadFuture;
       return;
@@ -1205,10 +1520,12 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   Future<void> saveToStorage() async {
+    if (cloud) { _persist(); return; }
     await LocalStorageService.saveState(toJson());
   }
 
   Future<void> restoreDefaults() async {
+    if (cloud) { throw StateError('Cloud records cannot be replaced with local demo defaults.'); }
     await LocalStorageService.clearStorage();
     _isSeeding = true;
     seedDefaultData();
@@ -1238,6 +1555,7 @@ class ModeratorDataProvider extends ChangeNotifier {
 
   // ── Reset everything (wipes out all data completely & deletes disk storage) ──
   Future<void> resetEverything() async {
+    if (cloud) { throw StateError('Local reset is unavailable for the cloud workspace.'); }
     _courses.clear();
     _professors.clear();
     _crs.clear();
@@ -1249,6 +1567,7 @@ class ModeratorDataProvider extends ChangeNotifier {
   }
 
   void resetSemester() {
+    if (cloud) { throw StateError('Archive cloud courses individually to preserve history.'); }
     _courses.clear();
     _professors.clear();
     _crs.clear();

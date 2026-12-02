@@ -20,7 +20,7 @@ class PortalProvider extends ChangeNotifier with WidgetsBindingObserver {
   List<Map<String, dynamic>> rows(String key) =>
       List<Map<String, dynamic>>.from(snapshot?[key] ?? []);
   bool get isAdmin =>
-      ['moderator', 'admin', 'developer'].contains(snapshot?['user']?['role']);
+      ['admin', 'developer'].contains(snapshot?['user']?['role']);
   String get role => snapshot?['user']?['role'] ?? '';
   Future<void> refresh() {
     if (saving || _disposed) return Future.value();

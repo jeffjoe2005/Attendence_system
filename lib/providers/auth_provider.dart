@@ -4,12 +4,15 @@ import '../services/mock_data_service.dart';
 import '../services/auth_api_service.dart';
 import '../services/api_service.dart';
 import 'moderator_data_provider.dart';
+import '../config/data_mode.dart';
 
 /// Manages authentication state:
 /// - Supports native Google OAuth 2.0 via GoogleSignIn and FastAPI verification
 /// - Saves authenticated users directly to AWS RDS PostgreSQL
 /// - Retains offline mock & dev sign-in support for seamless local testing
 class AuthProvider extends ChangeNotifier {
+  AuthProvider({this.localData});
+  final ModeratorDataProvider? localData;
   UserModel? _userModel;
   bool _isLoading = false;
   String? _error;
@@ -35,9 +38,12 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      _isBackendConnected = await ApiService.instance.checkConnection();
-      if (_isBackendConnected) {
-        final profile = await AuthApiService.instance.getProfile();
+      if (DataMode.phoneLocal) await localData?.initializeLocalPrototype();
+      _isBackendConnected =
+          !DataMode.phoneLocal && await ApiService.instance.checkConnection();
+      if (DataMode.phoneLocal || _isBackendConnected) {
+        final profile =
+            await AuthApiService.instance.getProfile(localData: localData);
         if (profile != null) {
           _userModel = profile;
         }
@@ -58,7 +64,8 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final user = await AuthApiService.instance.signInWithGoogle();
+      final user =
+          await AuthApiService.instance.signInWithGoogle(localData: localData);
       _userModel = user;
       _isLoading = false;
       notifyListeners();
@@ -74,7 +81,13 @@ class AuthProvider extends ChangeNotifier {
   // ─── Direct Email Sign In ─────────────────────────────────
   /// Signs in by email. Tries FastAPI dev endpoint if backend is available,
   /// otherwise uses local roster lookup.
-  Future<bool> signInWithEmail(String email, {ModeratorDataProvider? modData}) async {
+  Future<bool> signInWithEmail(String email,
+      {ModeratorDataProvider? modData}) async {
+    if (DataMode.cloud) {
+      _error = 'Use Google sign-in to access the cloud workspace.';
+      notifyListeners();
+      return false;
+    }
     _isLoading = true;
     _error = null;
     notifyListeners();
@@ -83,7 +96,8 @@ class AuthProvider extends ChangeNotifier {
 
     // 1. Attempt API dev login if backend is online
     try {
-      final isOnline = await ApiService.instance.checkConnection();
+      final isOnline =
+          !DataMode.phoneLocal && await ApiService.instance.checkConnection();
       if (isOnline) {
         final user = await AuthApiService.instance.devLogin(cleanEmail);
         _userModel = user;
@@ -120,7 +134,8 @@ class AuthProvider extends ChangeNotifier {
     }
 
     // 3. Check if registered as CR by Moderator
-    if (modData != null && modData.crs.any((c) => c['email']?.toLowerCase() == cleanEmail)) {
+    if (modData != null &&
+        modData.crs.any((c) => c['email']?.toLowerCase() == cleanEmail)) {
       final crName = ModeratorDataProvider.extractNameFromEmail(cleanEmail);
       _userModel = UserModel(
         uid: 'cr_${cleanEmail.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')}',
@@ -186,9 +201,11 @@ class AuthProvider extends ChangeNotifier {
     final email = defaultEmails[role.toLowerCase()] ?? '$role@nitgoa.ac.in';
 
     try {
-      final isOnline = await ApiService.instance.checkConnection();
+      final isOnline =
+          !DataMode.phoneLocal && await ApiService.instance.checkConnection();
       if (isOnline) {
-        final user = await AuthApiService.instance.devLogin(email, role: role.toLowerCase());
+        final user = await AuthApiService.instance
+            .devLogin(email, role: role.toLowerCase());
         _userModel = user;
         _isLoading = false;
         notifyListeners();
@@ -248,6 +265,28 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (DataMode.phoneLocal) {
+        final current = _userModel!;
+        final profile = current.copyWith(
+            name: name,
+            rollNumber: rollNumber,
+            branch: branch,
+            year: year,
+            semester: semester,
+            section: section,
+            profileCompleted: true,
+            updatedAt: DateTime.now());
+        final data = localData!;
+        final saved =
+            await data.saveLocalTool('profile_${current.uid}', profile.toMap());
+        if (!saved) {
+          throw Exception('Could not save your profile on this phone.');
+        }
+        _userModel = profile;
+        _isLoading = false;
+        notifyListeners();
+        return true;
+      }
       final updatedUser = await AuthApiService.instance.updateProfile(
         name: name,
         rollNumber: rollNumber,
@@ -257,7 +296,13 @@ class AuthProvider extends ChangeNotifier {
         section: section,
       );
       _userModel = updatedUser;
-    } catch (_) {
+    } catch (error) {
+      if (DataMode.phoneLocal) {
+        _error = error.toString();
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      }
       _userModel = _userModel!.copyWith(
         name: name,
         rollNumber: rollNumber,

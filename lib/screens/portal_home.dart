@@ -97,7 +97,7 @@ class _PortalHomeState extends State<PortalHome> {
           ? null
           : AppBar(
               title: Text(
-                  '${(p.isAdmin && !widget.professorOnly) ? 'Moderator' : role == 'cr' ? 'CR Attendance' : 'Professor'} Portal'),
+                  '${(p.isAdmin && !widget.professorOnly) ? 'Admin' : role == 'cr' ? 'CR Attendance' : 'Professor'} Portal'),
               actions: [
                   IconButton(
                       tooltip: 'Refresh',
@@ -175,7 +175,7 @@ class _PortalHomeState extends State<PortalHome> {
                         const Padding(
                             padding: EdgeInsets.all(24),
                             child: Text(
-                                'No courses available. Your moderator can assign courses and your professor can enroll students.')),
+                                'No courses available. Your admin can assign courses and your professor can enroll students.')),
                       if ((p.isAdmin && !widget.professorOnly))
                         ExpansionTile(
                           title: const Text(

@@ -5,6 +5,14 @@ import 'package:attendance_system/providers/auth_provider.dart';
 import 'package:attendance_system/providers/moderator_data_provider.dart';
 import 'package:attendance_system/screens/moderator/moderator_dashboard.dart';
 import 'package:attendance_system/screens/cr/cr_dashboard.dart';
+import 'package:attendance_system/providers/shared_attendance_provider.dart';
+
+class RegisteredCrAuth extends AuthProvider {
+  @override
+  String get userEmail => 'new.cr@nitgoa.ac.in';
+  @override
+  String get userName => 'Test Representative';
+}
 
 void main() {
   testWidgets('Test Add CR flow in ModeratorDashboard', (tester) async {
@@ -12,7 +20,8 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() => tester.view.resetPhysicalSize());
 
-    final modData = ModeratorDataProvider();
+    final modData = ModeratorDataProvider(
+        persistLocal: false, loadFromStorageOnStart: false);
     final auth = AuthProvider();
 
     await tester.pumpWidget(
@@ -53,15 +62,21 @@ void main() {
   });
 
   testWidgets('Test CRDashboard with added CR', (tester) async {
-    final modData = ModeratorDataProvider(seedDefaults: true);
-    final auth = AuthProvider();
-    modData.addCR('new.cr@nitgoa.ac.in', branch: 'ECE', semester: 'VI Sem');
+    final modData = ModeratorDataProvider(
+        seedDefaults: false,
+        loadFromStorageOnStart: false,
+        persistLocal: false);
+    final auth = RegisteredCrAuth();
+    final shared = SharedAttendanceProvider(modData);
+    modData.addCR('new.cr@nitgoa.ac.in',
+        name: 'Test Representative', branch: 'ECE', semester: 'VI Sem');
 
     await tester.pumpWidget(
       MultiProvider(
         providers: [
           ChangeNotifierProvider.value(value: modData),
-          ChangeNotifierProvider.value(value: auth),
+          ChangeNotifierProvider<AuthProvider>.value(value: auth),
+          ChangeNotifierProvider.value(value: shared),
         ],
         child: const MaterialApp(
           home: CRDashboard(),
@@ -70,6 +85,11 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('Rahul Patil'), findsWidgets);
+    expect(find.text('Welcome, Test Representative'), findsOneWidget);
+    expect(find.text('Developer preview · registered CR'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    shared.dispose();
+    modData.dispose();
+    auth.dispose();
   });
 }

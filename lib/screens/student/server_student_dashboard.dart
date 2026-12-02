@@ -1161,7 +1161,7 @@ class _EmptyCoursesCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            'No courses are registered for $branch – $semester.\nAsk the moderator to import the timetable.',
+            'No courses are registered for $branch – $semester.\nAsk the admin to import the timetable.',
             textAlign: TextAlign.center,
             style: const TextStyle(fontSize: 12.5, color: _kMuted, height: 1.4),
           ),

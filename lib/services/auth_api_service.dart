@@ -6,9 +6,13 @@ import 'package:flutter/foundation.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase;
 import 'package:google_sign_in/google_sign_in.dart';
+import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import '../models/user_model.dart';
 import 'api_service.dart';
+import '../config/data_mode.dart';
+import '../providers/moderator_data_provider.dart';
+import 'local_identity_service.dart';
 
 class AuthApiService {
   AuthApiService._();
@@ -49,7 +53,7 @@ class AuthApiService {
   );
 
   /// Authenticates using native Google Sign-In and verifies server-side with FastAPI
-  Future<UserModel> signInWithGoogle() async {
+  Future<UserModel> signInWithGoogle({ModeratorDataProvider? localData}) async {
     if (!supportsGoogleSignIn) {
       throw UnsupportedError(
         'Google sign-in is not supported in the Windows desktop app. '
@@ -58,6 +62,7 @@ class AuthApiService {
     }
 
     try {
+      if (!DataMode.phoneLocal) await _requireBackendConnection();
       if (kIsWeb) {
         final provider = firebase.GoogleAuthProvider();
         provider.setCustomParameters({'prompt': 'select_account'});
@@ -94,13 +99,50 @@ class AuthApiService {
         throw Exception('Failed to obtain Google ID Token.');
       }
 
+      if (DataMode.phoneLocal) {
+        final result =
+            await firebase.FirebaseAuth.instance.signInWithCredential(
+          firebase.GoogleAuthProvider.credential(
+              idToken: idToken, accessToken: googleAuth.accessToken),
+        );
+        return _localProfile(result.user!, localData!);
+      }
       return await _authenticateIdToken(idToken);
+    } on firebase.FirebaseAuthException catch (error) {
+      if (error.code == 'network-request-failed') {
+        throw Exception(_connectionMessage);
+      }
+      rethrow;
     } on TimeoutException {
-      throw Exception(
-          'Server unreachable: Could not connect to backend on port 8001.');
+      throw Exception(_connectionMessage);
+    } on SocketException {
+      throw Exception(_connectionMessage);
+    } on http.ClientException {
+      throw Exception(_connectionMessage);
     } catch (e) {
       debugPrint('Google Sign-In Error: $e');
       rethrow;
+    }
+  }
+
+  static String get _connectionMessage {
+    if (DataMode.phoneLocal) {
+      return 'Google sign-in needs an internet connection. Connect to Wi-Fi or mobile data and try again. No computer is required.';
+    }
+    final host = Uri.parse(ApiService.baseUrl).host;
+    final local = {'localhost', '127.0.0.1', '10.0.2.2', '::1'}.contains(host);
+    if (local && !kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      return 'Cannot reach the local sign-in server. Keep your phone connected '
+          'to the computer by USB and restart the Android development launcher, '
+          'then try again.';
+    }
+    return 'Cannot reach the sign-in server. Check your connection and make '
+        'sure the server is running, then try again.';
+  }
+
+  Future<void> _requireBackendConnection() async {
+    if (!await ApiService.instance.checkConnection()) {
+      throw Exception(_connectionMessage);
     }
   }
 
@@ -200,7 +242,7 @@ document.getElementById('signin').addEventListener('click',async()=>{
 </script></body></html>''';
 
   Future<UserModel> _authenticateFirebaseToken(String idToken) async {
-    await ApiService.instance.checkConnection();
+    await _requireBackendConnection();
     final data = await ApiService.instance.post(
       '/api/auth/firebase',
       body: {'id_token': idToken},
@@ -216,7 +258,7 @@ document.getElementById('signin').addEventListener('click',async()=>{
   }
 
   Future<UserModel> _authenticateIdToken(String idToken) async {
-    await ApiService.instance.checkConnection();
+    await _requireBackendConnection();
     final data = await ApiService.instance.post(
       '/api/auth/google',
       body: {'id_token': idToken},
@@ -243,7 +285,12 @@ document.getElementById('signin').addEventListener('click',async()=>{
   }
 
   /// Fetches current user profile from backend
-  Future<UserModel?> getProfile() async {
+  Future<UserModel?> getProfile({ModeratorDataProvider? localData}) async {
+    if (DataMode.phoneLocal) {
+      final user =
+          await firebase.FirebaseAuth.instance.authStateChanges().first;
+      return user == null ? null : _localProfile(user, localData!);
+    }
     try {
       final data = await ApiService.instance.get('/api/auth/me');
       if (data is Map<String, dynamic>) {
@@ -251,6 +298,26 @@ document.getElementById('signin').addEventListener('click',async()=>{
       }
     } catch (_) {}
     return null;
+  }
+
+  UserModel _localProfile(firebase.User user, ModeratorDataProvider data) {
+    final email = user.email ?? '';
+    if (!user.emailVerified || !isAllowedEmail(email)) {
+      throw Exception('Sign in with a verified, permitted Google account.');
+    }
+    data.registerLocalStudent(email,
+        user.displayName ?? ModeratorDataProvider.extractNameFromEmail(email));
+    final resolved = LocalIdentityService.resolve(data,
+        uid: user.uid,
+        email: email,
+        name: user.displayName ?? email.split('@').first);
+    final saved = data.localAttendanceTools['profile_${user.uid}'];
+    if (saved is Map) {
+      final profile =
+          UserModel.fromMap(Map<String, dynamic>.from(saved), user.uid);
+      return profile.copyWith(email: resolved.email, role: resolved.role);
+    }
+    return resolved;
   }
 
   /// Updates user profile on backend
@@ -280,7 +347,9 @@ document.getElementById('signin').addEventListener('click',async()=>{
 
   /// Signs out from Google and clears stored JWT token
   Future<void> signOut() async {
-    if (kIsWeb) await firebase.FirebaseAuth.instance.signOut();
+    if (kIsWeb || DataMode.phoneLocal) {
+      await firebase.FirebaseAuth.instance.signOut();
+    }
     try {
       await _googleSignIn.signOut();
     } catch (_) {}
@@ -294,7 +363,10 @@ document.getElementById('signin').addEventListener('click',async()=>{
       name: data['name'] ?? '',
       rollNumber: data['roll_number'] ?? '',
       branch: data['branch'] ?? 'ECE',
-      year: data['year'] ?? 1,
+      year: data['year'] ?? 0,
+      admissionYear: data['admission_year'] ?? 0,
+      rollSuffix: data['roll_suffix'] ?? '',
+      academicStatus: data['academic_status'] ?? 'unclassified',
       semester: data['semester'] ?? 1,
       section: data['section'],
       role: data['role'] ?? 'student',

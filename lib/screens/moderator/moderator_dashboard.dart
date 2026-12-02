@@ -7,10 +7,13 @@ import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/moderator_data_provider.dart';
+import 'moderator_overview.dart';
+import 'moderator_access_dialog.dart';
+import 'cloud_students_dialog.dart';
 
 enum ModColumnSort { slNo, code, name, branch, semester, type, professor }
 
-/// Moderator Portal — College-wide curriculum & faculty allocation control.
+/// Admin Portal — College-wide curriculum & faculty allocation control.
 /// UI redesign matching clean Inter minimalist aesthetics:
 /// - Charcoal & slate ink palette (#0F172A, #64748B, #E2E8F0, #F8FAFC, #F1F5F9)
 /// - Top action tools (Add Faculty, Import Excel/CSV, Add CR, + Course, Storage & Backup)
@@ -20,14 +23,17 @@ enum ModColumnSort { slNo, code, name, branch, semester, type, professor }
 /// - Clean spreadsheet table with inline professor picker, load counters, and course type badges
 /// - Density toggle (Compact / Comfortable), Zoom controls (85% - 130%), and Fullscreen Zoom Mode
 /// - Add/Edit Course modal dialog and toast notifications with Undo
-class ModeratorDashboard extends StatefulWidget {
-  const ModeratorDashboard({super.key});
+class AdminDashboard extends StatefulWidget {
+  const AdminDashboard({super.key});
 
   @override
-  State<ModeratorDashboard> createState() => _ModeratorDashboardState();
+  State<AdminDashboard> createState() => _ModeratorDashboardState();
 }
 
-class _ModeratorDashboardState extends State<ModeratorDashboard> {
+// Compatibility for existing imports; management is now the Admin Portal.
+typedef ModeratorDashboard = AdminDashboard;
+
+class _ModeratorDashboardState extends State<AdminDashboard> {
   // Palette constants
   static const Color ink = Color(0xFF0F172A);
   static const Color mut = Color(0xFF64748B);
@@ -298,14 +304,15 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
 
   void _deleteCourse(Map<String, String> course, ModeratorDataProvider data) {
     final code = course['code'] ?? '';
-    final prof = data.getProfessorForCourse(code);
-    data.removeCourse(code);
+    final prof = data.getProfessorForCourse(code, courseId: course['id']);
+    data.removeCourse(code, courseId: course['id']);
     _selectedCodes.remove(code);
     setState(() {});
     _showToast('$code deleted', onUndo: () {
       data.addCourse(
         course['name'] ?? '',
         code,
+        courseId: course['id'],
         branch: course['branch'],
         semester: course['semester'],
         type: course['type'] ?? 'Theory',
@@ -335,6 +342,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
         data.addCourse(
           c['name'] ?? '',
           code,
+          courseId: c['id'],
           branch: c['branch'],
           semester: c['semester'],
           type: c['type'] ?? 'Theory',
@@ -514,7 +522,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
           DropdownMenuItem<String>(
             value: name,
             child: Text(
-              '$name${dept.isNotEmpty ? " • $dept" : ""}${isMatch ? " (Recommended)" : ""}',
+              '$name${dept.isNotEmpty ? " • $dept" : ""}',
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 13,
@@ -537,7 +545,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
     String branch = course?['branch'] ?? (_branchFilter != 'All' ? _branchFilter : 'ECE');
     String sem = course?['semester'] ?? (_semFilter != 'All' ? _semFilter : 'VI Sem');
     String type = course?['type'] ?? 'Theory';
-    String prof = (course != null ? data.getProfessorForCourse(course['code'] ?? '') : null) ?? '';
+    String prof = (course != null ? data.getProfessorForCourse(course['code'] ?? '', courseId: course['id']) : null) ?? '';
     int profMode = 0;
     final newProfEmailCtrl = TextEditingController();
     final newProfNameCtrl = TextEditingController();
@@ -895,6 +903,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                               if (isEditing) {
                                 data.updateCourse(
                                   course['code'] ?? '',
+                                  courseId: course['id'],
                                   newCode: code,
                                   newName: name,
                                   newBranch: branch,
@@ -902,9 +911,9 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                                   newType: type,
                                 );
                                 if (prof.isNotEmpty) {
-                                  data.assignProfessor(code, prof);
+                                  data.assignProfessor(code, prof, courseId: course['id']);
                                 } else {
-                                  data.removeAssignment(code);
+                                  data.removeAssignment(code, courseId: course['id']);
                                 }
                                 _showToast('Course updated');
                               } else {
@@ -1098,6 +1107,10 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
   @override
   Widget build(BuildContext context) {
     final data = context.watch<ModeratorDataProvider>();
+    final auth = context.watch<AuthProvider>();
+    if (auth.userRole == 'moderator' || data.portalRoleForEmail(auth.userEmail) == 'moderator') {
+      return const ModeratorOverview();
+    }
     final courses = _getFilteredList(data);
 
     final totalCourses = data.courses.length;
@@ -1118,7 +1131,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
             const Icon(Icons.shield_rounded, color: ink, size: 20),
             const SizedBox(width: 8),
             const Text(
-              'Moderator Portal',
+              'Admin Portal',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: ink),
             ),
             const SizedBox(width: 8),
@@ -1144,7 +1157,9 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
             tooltip: 'Menu',
             icon: const Icon(Icons.more_vert_rounded, color: ink),
             onSelected: (val) {
-              if (val == 'reset') {
+              if (val == 'moderators') {
+                showDialog(context: context, builder: (_) => const ModeratorAccessDialog());
+              } else if (val == 'reset') {
                 _confirmResetEverything(data);
               } else if (val == 'reload') {
                 data.seedDefaultData();
@@ -1154,6 +1169,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
               }
             },
             itemBuilder: (ctx) => [
+              const PopupMenuItem(value: 'moderators', child: Text('Moderator Access')),
               const PopupMenuItem(
                 value: 'reload',
                 child: Row(
@@ -1230,6 +1246,11 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                       label: 'Storage & Backup',
                       isActive: _activeTopAction == 4,
                     ),
+                    if (data.cloud) ...[
+                      const SizedBox(width: 8),
+                      _buildToolButton(index: 5, label: 'Registered students (${data.students.length})',
+                        isActive: false, onTapDirect: () => showCloudStudents(context)),
+                    ],
                   ],
                 ),
               ),
@@ -2215,7 +2236,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Select an existing professor from the college roster. Matching $_courseBranch faculty are highlighted with (Recommended).',
+                        'Select an existing professor from the college roster.',
                         style: const TextStyle(fontSize: 11, color: mut),
                       ),
                     ] else ...[
@@ -2596,7 +2617,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
           OutlinedButton.icon(
             onPressed: () async {
               await data.saveToStorage();
-              _showToast('All changes flushed to disk!');
+              _showToast(data.cloud ? 'Cloud save status is shown below.' : 'All changes flushed to disk!');
             },
             icon: const Icon(Icons.save_rounded, size: 16, color: blue),
             label: const Text('Force Save Now', style: TextStyle(color: blue)),
@@ -2607,7 +2628,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
             ),
           ),
           OutlinedButton.icon(
-            onPressed: () => _confirmResetEverything(data),
+            onPressed: data.cloud ? null : () => _confirmResetEverything(data),
             icon: const Icon(Icons.restart_alt_rounded, size: 16, color: red),
             label: const Text('Reset Everything', style: TextStyle(color: red)),
             style: OutlinedButton.styleFrom(
@@ -2723,7 +2744,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
           final branch = c['branch'] ?? ModeratorDataProvider.deriveBranch(code);
           final sem = c['semester'] ?? 'General';
           final type = c['type'] ?? 'Theory';
-          final prof = data.getProfessorForCourse(code);
+          final prof = data.getProfessorForCourse(code, courseId: c['id']);
           final isSelected = _selectedCodes.contains(code);
 
           return TableRow(
@@ -2872,10 +2893,10 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                                   items: profItems,
                                   onChanged: (newProf) {
                                     if (newProf == null || newProf.isEmpty) {
-                                      data.removeAssignment(code);
+                                      data.removeAssignment(code, courseId: c['id']);
                                       _showToast('$code unassigned');
                                     } else {
-                                      data.assignProfessor(code, newProf);
+                                      data.assignProfessor(code, newProf, courseId: c['id']);
                                       _showToast('$code → $newProf');
                                     }
                                   },
@@ -2931,7 +2952,7 @@ class _ModeratorDashboardState extends State<ModeratorDashboard> {
                                 items: _buildProfDropdownItems(data, preferredBranch: branch, includeUnassigned: false),
                                 onChanged: (newProf) {
                                   if (newProf != null && newProf.isNotEmpty) {
-                                    data.assignProfessor(code, newProf);
+                                    data.assignProfessor(code, newProf, courseId: c['id']);
                                     _showToast('$code → $newProf');
                                   }
                                 },

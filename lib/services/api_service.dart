@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../config/data_mode.dart';
 
 class ApiService {
   ApiService._();
@@ -15,11 +16,11 @@ class ApiService {
 
   /// Default API URL:
   /// - Override at build time via `--dart-define=API_BASE_URL=...`
-  /// - Android Emulator: 10.0.2.2:8000 (auto-detects adb-reversed localhost:8000 on physical devices)
-  /// - Windows / Web / iOS Simulator: localhost:8000
+  /// - Android: localhost:8001 via adb reverse; emulator fallback 10.0.2.2.
+  /// - Windows / iOS Simulator: localhost:8001; Web: current origin.
   /// - EC2 / Production: Set via setBaseUrl("https://your-ec2-domain.com") or API_BASE_URL
   static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
-  static bool _hasCustomBaseUrl = _envBaseUrl.isNotEmpty;
+  static bool _hasCustomBaseUrl = _envBaseUrl.isNotEmpty || DataMode.cloud;
   static String _baseUrl = _defaultBaseUrl();
 
   static String _defaultBaseUrl() {
@@ -28,6 +29,7 @@ class ApiService {
           ? _envBaseUrl.substring(0, _envBaseUrl.length - 1)
           : _envBaseUrl;
     }
+    if (DataMode.cloud) return 'https://65.2.8.114';
     if (kIsWeb) return Uri.base.origin;
     try {
       if (Platform.isAndroid) return 'http://localhost:8001';

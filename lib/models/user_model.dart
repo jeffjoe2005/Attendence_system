@@ -6,6 +6,9 @@ class UserModel {
   final String rollNumber;
   final String branch;
   final int year;
+  final int admissionYear;
+  final String rollSuffix;
+  final String academicStatus;
   final int semester;
   final String? section; // Only for Year 1 students
   final String role;     // moderator, admin, professor, cr, student
@@ -20,6 +23,9 @@ class UserModel {
     required this.rollNumber,
     required this.branch,
     required this.year,
+    this.admissionYear = 0,
+    this.rollSuffix = '',
+    this.academicStatus = 'unclassified',
     required this.semester,
     this.section,
     required this.role,
@@ -37,6 +43,9 @@ class UserModel {
       rollNumber: data['rollNumber'] ?? '',
       branch: data['branch'] ?? '',
       year: data['year'] ?? 1,
+      admissionYear: data['admissionYear'] ?? 0,
+      rollSuffix: data['rollSuffix'] ?? '',
+      academicStatus: data['academicStatus'] ?? 'unclassified',
       semester: data['semester'] ?? 1,
       section: data['section'],
       role: data['role'] ?? 'student',
@@ -55,6 +64,9 @@ class UserModel {
       'rollNumber': rollNumber,
       'branch': branch,
       'year': year,
+      'admissionYear': admissionYear,
+      'rollSuffix': rollSuffix,
+      'academicStatus': academicStatus,
       'semester': semester,
       'section': section,
       'role': role,
@@ -72,6 +84,9 @@ class UserModel {
     String? rollNumber,
     String? branch,
     int? year,
+    int? admissionYear,
+    String? rollSuffix,
+    String? academicStatus,
     int? semester,
     String? section,
     String? role,
@@ -86,6 +101,9 @@ class UserModel {
       rollNumber: rollNumber ?? this.rollNumber,
       branch: branch ?? this.branch,
       year: year ?? this.year,
+      admissionYear: admissionYear ?? this.admissionYear,
+      rollSuffix: rollSuffix ?? this.rollSuffix,
+      academicStatus: academicStatus ?? this.academicStatus,
       semester: semester ?? this.semester,
       section: section ?? this.section,
       role: role ?? this.role,
